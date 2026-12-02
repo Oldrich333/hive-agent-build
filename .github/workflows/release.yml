@@ -1,0 +1,91 @@
+# Builds one Hive agent release from a commit on the source repo's main and signs its manifest keyless (Sigstore: Fulcio + Rekor).
+# Self-contained on purpose: no script from this repo or any action from elsewhere runs here; every tool is pinned by version and sha256.
+# Logs stay quiet: build output goes to files, the log shows a summary (and the error lines when a step fails).
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      commit: {description: "source commit (40 hex, on main)", required: true}
+      release: {description: "release number YYYYMMDDNN", required: true}
+concurrency: {group: release, cancel-in-progress: false}
+permissions: {contents: write, id-token: write}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SOURCE_REPO: Oldrich333/hive20-platform
+      RUST: "1.100.1"
+      ZIG: "0.15.2"
+      ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+      ZIGBUILD: "0.24.1"
+      COSIGN: v3.1.6
+      COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+      ENGINE_REPO: https://github.com/vercel-labs/agent-desktop.git
+      ENGINE_TAG: v1.3.1
+      ENGINE_COMMIT: b0b7277
+    steps:
+      - name: inputs
+        env: {C: "${{ inputs.commit }}", R: "${{ inputs.release }}"}
+        run: |
+          set -euo pipefail
+          [[ "$C" =~ ^[0-9a-f]{40}$ ]] || { echo "commit: 40 hex"; exit 2; }
+          [[ "$R" =~ ^20[0-9]{8}$ ]] || { echo "release: YYYYMMDDNN"; exit 2; }
+          echo "COMMIT=$C" >> "$GITHUB_ENV"; echo "RELEASE=$R" >> "$GITHUB_ENV"
+      - name: source (read-only deploy key; the commit must be on main)
+        env: {KEY: "${{ secrets.SOURCE_DEPLOY_KEY }}"}
+        run: |
+          set -euo pipefail
+          umask 077; mkdir -p ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/source; unset KEY
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/source -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone -q --no-checkout "git@github.com:$SOURCE_REPO.git" src 2>/dev/null
+          cd src; git checkout -q "$COMMIT" 2>/dev/null
+          git merge-base --is-ancestor "$COMMIT" origin/main || { echo "commit is not on main"; exit 2; }
+          rm -f ~/.ssh/source; echo "source at $(git rev-parse --short=12 HEAD), on main"
+      - name: toolchain (pinned)
+        run: |
+          set -euo pipefail
+          { rustup toolchain install "$RUST" --profile minimal -t x86_64-pc-windows-gnu -t aarch64-pc-windows-gnullvm -t x86_64-unknown-linux-musl -t aarch64-unknown-linux-musl
+            rustup default "$RUST"
+            curl -sSfL -o zig.tar.xz "https://ziglang.org/download/$ZIG/zig-x86_64-linux-$ZIG.tar.xz"
+            echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -; tar -xJf zig.tar.xz; echo "$PWD/zig-x86_64-linux-$ZIG" >> "$GITHUB_PATH"
+            cargo install --locked cargo-zigbuild --version "$ZIGBUILD"
+            sudo apt-get -qq install -y binutils-mingw-w64-x86-64
+            curl -sSfL -o cosign "https://github.com/sigstore/cosign/releases/download/$COSIGN/cosign-linux-amd64"
+            echo "$COSIGN_SHA256  cosign" | sha256sum -c -; chmod +x cosign; sudo mv cosign /usr/local/bin/; } > toolchain.log 2>&1 || { tail -30 toolchain.log; exit 1; }
+          rustc --version; zig version; cosign version 2>/dev/null | grep -i gitversion
+      - name: engines (agent-desktop, built from the vendor's tag)
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch "$ENGINE_TAG" "$ENGINE_REPO" engine
+          [ "$(git -C engine rev-parse --short=7 HEAD)" = "$ENGINE_COMMIT" ] || { echo "engine tag moved"; exit 2; }
+          ok=1
+          build() { (cd engine && CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld" $2 cargo zigbuild --release --target "$1" --bin agent-desktop) >> engine.log 2>&1 || { ok=0; echo "engine $1 FAILED"; }; }
+          build x86_64-pc-windows-gnu ""
+          build aarch64-pc-windows-gnullvm "env CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-Clink-arg=-lunwind"
+          build x86_64-unknown-linux-musl ""
+          build aarch64-unknown-linux-musl ""
+          [ $ok = 1 ] || { grep -E "^error" -A4 engine.log | sed "s#$PWD/##g" | head -60; exit 1; }
+          for p in windows-x86_64:x86_64-pc-windows-gnu:.exe windows-aarch64:aarch64-pc-windows-gnullvm:.exe linux-x86_64:x86_64-unknown-linux-musl: linux-aarch64:aarch64-unknown-linux-musl:; do
+            IFS=: read d t x <<< "$p"; mkdir -p eng/$d; cp engine/target/$t/release/agent-desktop$x eng/$d/; done
+          sha256sum eng/*/* | sed "s#  eng/#  #"; echo "warnings: $(grep -c '^warning' engine.log || true)"
+      - name: agent release (setup/build.sh)
+        run: |
+          set -euo pipefail
+          cd src/ops/hive-oc/device-lane/agent
+          export HIVE_AGENT_RELEASE="$RELEASE" HIVE_ENGINE_DIR="$GITHUB_WORKSPACE/eng" CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" HIVE_SIGN_CONF=/nonexistent
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld"
+          cargo fetch --locked > "$GITHUB_WORKSPACE/fetch.log" 2>&1 || { tail -20 "$GITHUB_WORKSPACE/fetch.log"; exit 1; }
+          bash setup/build.sh "$GITHUB_WORKSPACE/out" > "$GITHUB_WORKSPACE/build.log" 2>&1 || { grep -E "^error|HiveAgent-Setup.exe imports|^hive-agent-release" -A4 "$GITHUB_WORKSPACE/build.log" | sed "s#$GITHUB_WORKSPACE/##g" | head -60; exit 1; }
+          cd "$GITHUB_WORKSPACE/out"; sha256sum * | grep -v SHA256SUMS; echo "warnings: $(grep -c '^warning' "$GITHUB_WORKSPACE/build.log" || true)"
+          python3 -c "import json;m=json.load(open('hive-agent-release.json'));print('release',m['release'],len(m['files']),'files')"
+      - name: sign keyless + publish
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set -euo pipefail
+          cd out
+          cosign sign-blob --yes --bundle hive-agent-release.sigstore.json hive-agent-release.json > ../sign.log 2>&1 || { tail -20 ../sign.log; exit 1; }
+          tag="r$RELEASE-$(echo "$COMMIT" | cut -c1-12)"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Hive agent $RELEASE" --notes "Built from $SOURCE_REPO@$COMMIT by run $GITHUB_RUN_ID." ./* > ../publish.log 2>&1 || { tail -10 ../publish.log; exit 1; }
+          echo "published $tag"
