@@ -39,7 +39,7 @@ jobs:
           umask 077; mkdir -p ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/source; unset KEY
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/source -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone -q --no-checkout "git@github.com:$SOURCE_REPO.git" src 2>/dev/null
+          git clone -q --no-checkout --filter=blob:none "git@github.com:$SOURCE_REPO.git" src 2>/dev/null
           cd src; git checkout -q "$COMMIT" 2>/dev/null
           git merge-base --is-ancestor "$COMMIT" origin/main || { echo "commit is not on main"; exit 2; }
           rm -f ~/.ssh/source; echo "source at $(git rev-parse --short=12 HEAD), on main"
@@ -54,7 +54,7 @@ jobs:
             sudo apt-get -qq install -y binutils-mingw-w64-x86-64
             curl -sSfL -o cosign "https://github.com/sigstore/cosign/releases/download/$COSIGN/cosign-linux-amd64"
             echo "$COSIGN_SHA256  cosign" | sha256sum -c -; chmod +x cosign; sudo mv cosign /usr/local/bin/; } > toolchain.log 2>&1 || { tail -30 toolchain.log; exit 1; }
-          rustc --version; zig version; cosign version 2>/dev/null | grep -i gitversion
+          rustc --version; "$PWD/zig-x86_64-linux-$ZIG/zig" version; cosign version 2>/dev/null | grep -i gitversion
       - name: engines (agent-desktop, built from the vendor's tag)
         run: |
           set -euo pipefail
