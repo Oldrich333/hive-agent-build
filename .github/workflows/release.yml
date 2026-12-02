@@ -59,6 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone -q --depth 1 --branch "$ENGINE_TAG" "$ENGINE_REPO" engine
+          export RUSTUP_TOOLCHAIN="$RUST"  # the vendor pins its own toolchain (rust-toolchain.toml); ours carries the targets and built the shipped engines
           [ "$(git -C engine rev-parse --short=7 HEAD)" = "$ENGINE_COMMIT" ] || { echo "engine tag moved"; exit 2; }
           ok=1
           build() { (cd engine && CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld" $2 cargo zigbuild --release --target "$1" --bin agent-desktop) >> engine.log 2>&1 || { ok=0; echo "engine $1 FAILED"; }; }
