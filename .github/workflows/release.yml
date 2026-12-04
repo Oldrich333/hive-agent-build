@@ -1,4 +1,4 @@
-# Builds one Hive agent release from a commit on the source repo's main and signs its manifest keyless (Sigstore: Fulcio + Rekor).
+# Builds one Hive agent release from a commit on the source repo's main and signs its manifest and each per-OS pin keyless (Sigstore: Fulcio + Rekor).
 # Self-contained on purpose: no script from this repo or any action from elsewhere runs here; every tool is pinned by version and sha256.
 # Logs stay quiet: build output goes to files, the log shows a summary (and the error lines when a step fails).
 name: release
@@ -86,7 +86,8 @@ jobs:
         run: |
           set -euo pipefail
           cd out
-          cosign sign-blob --yes --bundle hive-agent-release.sigstore.json hive-agent-release.json > ../sign.log 2>&1 || { tail -20 ../sign.log; exit 1; }
+          for m in hive-agent-release.json hive-agent-release-windows.json hive-agent-release-linux.json; do
+            cosign sign-blob --yes --bundle "${m%.json}.sigstore.json" "$m" >> ../sign.log 2>&1 || { tail -20 ../sign.log; exit 1; }; done
           tag="r$RELEASE-$(echo "$COMMIT" | cut -c1-12)"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Hive agent $RELEASE" --notes "Built from $SOURCE_REPO@$COMMIT by run $GITHUB_RUN_ID." ./* > ../publish.log 2>&1 || { tail -10 ../publish.log; exit 1; }
           echo "published $tag"
