@@ -46,7 +46,7 @@ jobs:
       - name: toolchain (pinned)
         run: |
           set -euo pipefail
-          { rustup toolchain install "$RUST" --profile minimal -t x86_64-pc-windows-gnu -t aarch64-pc-windows-gnullvm -t x86_64-unknown-linux-musl -t aarch64-unknown-linux-musl
+          { rustup toolchain install "$RUST" --profile minimal -t x86_64-pc-windows-gnu -t aarch64-pc-windows-gnullvm -t x86_64-unknown-linux-musl -t aarch64-unknown-linux-musl -t x86_64-unknown-linux-gnu -t aarch64-unknown-linux-gnu
             rustup default "$RUST"
             curl -sSfL -o zig.tar.xz "https://ziglang.org/download/$ZIG/zig-x86_64-linux-$ZIG.tar.xz"
             echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -; tar -xJf zig.tar.xz; echo "$PWD/zig-x86_64-linux-$ZIG" >> "$GITHUB_PATH"
@@ -78,7 +78,10 @@ jobs:
           export HIVE_AGENT_RELEASE="$RELEASE" HIVE_ENGINE_DIR="$GITHUB_WORKSPACE/eng" CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" HIVE_SIGN_CONF=/nonexistent
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld"
           cargo fetch --locked > "$GITHUB_WORKSPACE/fetch.log" 2>&1 || { tail -20 "$GITHUB_WORKSPACE/fetch.log"; exit 1; }
-          bash setup/build.sh "$GITHUB_WORKSPACE/out" > "$GITHUB_WORKSPACE/build.log" 2>&1 || { grep -E "^error|HiveAgent-Setup.exe imports|^hive-agent-release" -A4 "$GITHUB_WORKSPACE/build.log" | sed "s#$GITHUB_WORKSPACE/##g" | head -60; exit 1; }
+          export HIVE_UI_SYSROOT="$GITHUB_WORKSPACE/ui-sysroot"  # the Linux window process links against Ubuntu 22.04 packages (setup/ui-sysroot.py)
+          for d in amd64 arm64; do python3 setup/ui-sysroot.py "$HIVE_UI_SYSROOT/$d" "$d" >> "$GITHUB_WORKSPACE/sysroot.log" 2>&1 || { tail -20 "$GITHUB_WORKSPACE/sysroot.log"; exit 1; }; done
+          (cd ../agent-ui && cargo fetch --locked >> "$GITHUB_WORKSPACE/fetch.log" 2>&1) || { tail -20 "$GITHUB_WORKSPACE/fetch.log"; exit 1; }
+          bash setup/build.sh "$GITHUB_WORKSPACE/out" > "$GITHUB_WORKSPACE/build.log" 2>&1 || { grep -E "^error|no sysroot|HiveAgent-Setup.exe imports|^hive-agent-release" -A4 "$GITHUB_WORKSPACE/build.log" | sed "s#$GITHUB_WORKSPACE/##g" | head -60; exit 1; }
           cd "$GITHUB_WORKSPACE/out"; sha256sum * | grep -v SHA256SUMS; echo "warnings: $(grep -c '^warning' "$GITHUB_WORKSPACE/build.log" || true)"
           python3 -c "import json;m=json.load(open('hive-agent-release.json'));print('release',m['release'],len(m['files']),'files')"
       - name: sign keyless + publish
