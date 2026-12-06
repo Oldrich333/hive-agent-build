@@ -23,7 +23,7 @@ jobs:
       COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
       ENGINE_REPO: https://github.com/vercel-labs/agent-desktop.git
       ENGINE_TAG: v1.3.1
-      ENGINE_COMMIT: b0b7277
+      ENGINE_COMMIT: b0b7277bea09b770ef9d1fb45aad667bc432cd57
     steps:
       - name: inputs
         env: {C: "${{ inputs.commit }}", R: "${{ inputs.release }}"}
@@ -31,6 +31,10 @@ jobs:
           set -euo pipefail
           [[ "$C" =~ ^[0-9a-f]{40}$ ]] || { echo "commit: 40 hex"; exit 2; }
           [[ "$R" =~ ^20[0-9]{8}$ ]] || { echo "release: YYYYMMDDNN"; exit 2; }
+          # a PC never takes a lower release: the number is bound to the run's UTC day (no lock-out number far ahead) and above every built one
+          [ "${R:0:8}" = "$(date -u +%Y%m%d)" ] || { echo "release: must begin with the run's UTC date $(date -u +%Y%m%d)"; exit 2; }
+          newest=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY.git" | sed -nE 's#.*refs/tags/r(20[0-9]{8})-[0-9a-f]{12}$#\1#p' | sort -n | tail -1)
+          [ -z "$newest" ] || [ "$R" -gt "$newest" ] || { echo "release: $R is not above the newest built release $newest"; exit 2; }
           echo "COMMIT=$C" >> "$GITHUB_ENV"; echo "RELEASE=$R" >> "$GITHUB_ENV"
       - name: source (read-only deploy key; the commit must be on main)
         env: {KEY: "${{ secrets.SOURCE_DEPLOY_KEY }}"}
@@ -42,6 +46,8 @@ jobs:
           git clone -q --no-checkout --filter=blob:none "git@github.com:$SOURCE_REPO.git" src 2>/dev/null
           cd src; git checkout -q "$COMMIT" 2>/dev/null
           git merge-base --is-ancestor "$COMMIT" origin/main || { echo "commit is not on main"; exit 2; }
+          # no old code under a new number: the source commit is at most 2 days old
+          [ $(( $(date +%s) - $(git log -1 --format=%ct "$COMMIT") )) -le 172800 ] || { echo "commit is older than 2 days"; exit 2; }
           rm -f ~/.ssh/source; echo "source at $(git rev-parse --short=12 HEAD), on main"
       - name: toolchain (pinned)
         run: |
@@ -60,7 +66,7 @@ jobs:
           set -euo pipefail
           git clone -q --depth 1 --branch "$ENGINE_TAG" "$ENGINE_REPO" engine
           export RUSTUP_TOOLCHAIN="$RUST"  # the vendor pins its own toolchain (rust-toolchain.toml); ours carries the targets and built the shipped engines
-          [ "$(git -C engine rev-parse --short=7 HEAD)" = "$ENGINE_COMMIT" ] || { echo "engine tag moved"; exit 2; }
+          [ "$(git -C engine rev-parse HEAD)" = "$ENGINE_COMMIT" ] || { echo "engine tag moved"; exit 2; }
           ok=1
           build() { (cd engine && CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld" $2 cargo zigbuild --release --target "$1" --bin agent-desktop) >> engine.log 2>&1 || { ok=0; echo "engine $1 FAILED"; }; }
           build x86_64-pc-windows-gnu ""
@@ -89,8 +95,31 @@ jobs:
         run: |
           set -euo pipefail
           cd out
+          # signing config pinned (Sigstore's of 2026-12-06): Fulcio v1 + Rekor v1, whose signed entry timestamp the PC checks; a TUF change of
+          # Sigstore's config (Rekor v2) then cannot change the bundle shape under us
+          cat > ../signing-config.json <<'EOF'
+          {"mediaType": "application/vnd.dev.sigstore.signingconfig.v0.2+json",
+           "caUrls": [{"url": "https://fulcio.sigstore.dev", "majorApiVersion": 1, "validFor": {"start": "2022-04-13T20:06:15.000Z"}, "operator": "sigstore.dev"}],
+           "oidcUrls": [{"url": "https://oauth2.sigstore.dev/auth", "majorApiVersion": 1, "validFor": {"start": "2022-04-13T20:06:15.000Z"}, "operator": "sigstore.dev"}],
+           "rekorTlogUrls": [{"url": "https://rekor.sigstore.dev", "majorApiVersion": 1, "validFor": {"start": "2021-01-12T11:53:27.000Z"}, "operator": "sigstore.dev"}],
+           "tsaUrls": [{"url": "https://timestamp.sigstore.dev/api/v1/timestamp", "majorApiVersion": 1, "validFor": {"start": "2025-07-04T00:00:00Z"}, "operator": "sigstore.dev"}],
+           "rekorTlogConfig": {"selector": "ANY"}, "tsaConfig": {"selector": "ANY"}}
+          EOF
+          # the trust material the PC pins (ci_trust.rs: the 2022 Fulcio chain, Rekor v1; + ctlog 2022 for cosign's SCT check), never live TUF: a
+          # Sigstore rotation fails here, not on every PC; its CA + Rekor entries change only together with a PC trust-rotation release (the ctlog
+          # entry, which the PC does not read, may change alone)
+          cat > ../pc-trusted-root.json <<'EOF'
+          {"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","tlogs":[{"baseUrl":"https://rekor.sigstore.dev","hashAlgorithm":"SHA2_256","publicKey":{"rawBytes":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwrkBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==","keyDetails":"PKIX_ECDSA_P256_SHA_256","validFor":{"start":"2021-01-12T11:53:27Z"}},"logId":{"keyId":"wNI9atQGlz+VWfO6LRygH4QUfY/8W4RFwiT5i5WRgB0="}}],"certificateAuthorities":[{"subject":{"organization":"sigstore.dev","commonName":"sigstore"},"uri":"https://fulcio.sigstore.dev","certChain":{"certificates":[{"rawBytes":"MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8RVS/ysH+NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV77LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjpKFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZIzj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJRnZU84/9DZdnFvvxmAjBOt6QpBlc4J/0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsPmygUY7Ii2zbdCdliiow="},{"rawBytes":"MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7XeFT4rb3PQGwS4IajtLk3/OlnpgangaBclYpsYBr5i+4ynB07ceb3LP0OIOZdxexX69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92jYzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRYwB5fkUWlZql6zJChkyLQKsXF+jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQKsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCMWP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ"}]},"validFor":{"start":"2022-04-13T20:06:15Z"}}],"ctlogs":[{"baseUrl":"https://ctfe.sigstore.dev/2022","hashAlgorithm":"SHA2_256","publicKey":{"rawBytes":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiPSlFi0CmFTfEjCUqF9HuCEcYXNKAaYalIJmBZ8yyezPjTqhxrKBpMnaocVtLJBI1eM3uXnQzQGAJdJ4gs9Fyw==","keyDetails":"PKIX_ECDSA_P256_SHA_256","validFor":{"start":"2022-10-20T00:00:00Z"}},"logId":{"keyId":"3T0wasbHETJjGR4cmWc3AqJKXrjePK3/h4pygC8p7o4="}}],"timestampAuthorities":[]}
+          EOF
+          id="https://github.com/Oldrich333/hive-agent-build/.github/workflows/release.yml@refs/heads/main"
           for m in hive-agent-release.json hive-agent-release-windows.json hive-agent-release-linux.json; do
-            cosign sign-blob --yes --bundle "${m%.json}.sigstore.json" "$m" >> ../sign.log 2>&1 || { tail -20 ../sign.log; exit 1; }; done
+            b="${m%.json}.sigstore.json"
+            cosign sign-blob --yes --signing-config ../signing-config.json --bundle "$b" "$m" >> ../sign.log 2>&1 || { tail -20 ../sign.log; exit 1; }
+            # the bundle the PC will check, checked here first: full verify, then the one shape the PC reads (one Rekor v1 entry with its SET)
+            cosign verify-blob --trusted-root ../pc-trusted-root.json --bundle "$b" --certificate-identity "$id" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$m" >> ../sign.log 2>&1 || { tail -20 ../sign.log; exit 1; }
+            python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["verificationMaterial"]["tlogEntries"]; ok=len(t)==1 and t[0]["logId"]["keyId"]=="wNI9atQGlz+VWfO6LRygH4QUfY/8W4RFwiT5i5WRgB0=" and t[0]["kindVersion"]=={"kind":"hashedrekord","version":"0.0.1"} and bool(t[0].get("inclusionPromise",{}).get("signedEntryTimestamp")); sys.exit(0 if ok else f"{sys.argv[1]}: not one Rekor v1 hashedrekord entry with its SET")' "$b"
+          done
+          echo "signed and self-checked: $(ls *.sigstore.json | tr '\n' ' ')"
           tag="r$RELEASE-$(echo "$COMMIT" | cut -c1-12)"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Hive agent $RELEASE" --notes "Built from $SOURCE_REPO@$COMMIT by run $GITHUB_RUN_ID." ./* > ../publish.log 2>&1 || { tail -10 ../publish.log; exit 1; }
           echo "published $tag"
